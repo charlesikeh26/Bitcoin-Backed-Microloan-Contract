@@ -16,6 +16,15 @@
 (define-constant LOAN_DURATION_BLOCKS u2160)
 (define-constant LIQUIDATION_PENALTY u10)
 
+(define-constant ERR_EXTENSION_NOT_ALLOWED (err u12))
+(define-constant ERR_MAX_EXTENSIONS_REACHED (err u13))
+(define-constant ERR_EXTENSION_FEE_INSUFFICIENT (err u14))
+
+(define-constant EXTENSION_FEE_RATE u3)
+(define-constant MAX_EXTENSIONS u3)
+(define-constant EXTENSION_DURATION_BLOCKS u1440)
+
+
 (define-data-var loan-id-counter uint u0)
 (define-data-var total-loans uint u0)
 (define-data-var total-collateral uint u0)
@@ -223,6 +232,78 @@
             total-interest: total-interest,
             total-repayment: (+ loan-amount total-interest),
             loan-duration-blocks: LOAN_DURATION_BLOCKS
+        })
+    )
+)
+
+(define-map loan-extensions uint {
+    extensions-used: uint,
+    total-extension-fees: uint,
+    last-extension-block: uint
+})
+
+(define-private (calculate-extension-fee (loan-amount uint) (remaining-balance uint))
+    (/ (* remaining-balance EXTENSION_FEE_RATE) u100)
+)
+
+(define-private (can-extend-loan (loan-id uint))
+    (match (map-get? loans loan-id)
+        loan-data (let ((extension-data (default-to {extensions-used: u0, total-extension-fees: u0, last-extension-block: u0} 
+                                         (map-get? loan-extensions loan-id)))
+                       (current-ratio (calculate-collateral-ratio 
+                                     (get collateral-amount loan-data) 
+                                     (get loan-amount loan-data))))
+            (and 
+                (not (get repaid loan-data))
+                (not (get liquidated loan-data))
+                (< (get extensions-used extension-data) MAX_EXTENSIONS)
+                (>= current-ratio MIN_COLLATERAL_RATIO)
+                (< stacks-block-height (get end-block loan-data))
+            )
+        )
+        false
+    )
+)
+
+(define-public (extend-loan (loan-id uint))
+    (let ((loan-data (unwrap! (map-get? loans loan-id) ERR_LOAN_NOT_FOUND))
+          (loan-details (unwrap! (get-loan-details loan-id) ERR_LOAN_NOT_FOUND))
+          (extension-data (default-to {extensions-used: u0, total-extension-fees: u0, last-extension-block: u0} 
+                          (map-get? loan-extensions loan-id)))
+          (extension-fee (calculate-extension-fee (get loan-amount loan-data) (get remaining-balance loan-details))))
+        
+        (asserts! (is-eq tx-sender (get borrower loan-data)) ERR_NOT_AUTHORIZED)
+        (asserts! (can-extend-loan loan-id) ERR_EXTENSION_NOT_ALLOWED)
+        
+        (try! (stx-transfer? extension-fee tx-sender (as-contract tx-sender)))
+        
+        (map-set loans loan-id (merge loan-data {
+            end-block: (+ (get end-block loan-data) EXTENSION_DURATION_BLOCKS)
+        }))
+        
+        (map-set loan-extensions loan-id {
+            extensions-used: (+ (get extensions-used extension-data) u1),
+            total-extension-fees: (+ (get total-extension-fees extension-data) extension-fee),
+            last-extension-block: stacks-block-height
+        })
+        
+        (ok {
+            extended: true,
+            new-end-block: (+ (get end-block loan-data) EXTENSION_DURATION_BLOCKS),
+            extension-fee: extension-fee,
+            extensions-remaining: (- MAX_EXTENSIONS (+ (get extensions-used extension-data) u1))
+        })
+    )
+)
+
+(define-read-only (get-extension-info (loan-id uint))
+    (let ((extension-data (default-to {extensions-used: u0, total-extension-fees: u0, last-extension-block: u0} 
+                          (map-get? loan-extensions loan-id))))
+        (ok {
+            extensions-used: (get extensions-used extension-data),
+            extensions-remaining: (- MAX_EXTENSIONS (get extensions-used extension-data)),
+            total-extension-fees: (get total-extension-fees extension-data),
+            can-extend: (can-extend-loan loan-id)
         })
     )
 )
