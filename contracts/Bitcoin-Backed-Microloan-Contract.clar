@@ -29,6 +29,9 @@
 (define-data-var total-loans uint u0)
 (define-data-var total-collateral uint u0)
 
+(define-constant ERR_TOPUP_NOT_ALLOWED (err u12))
+(define-constant ERR_TOPUP_AMOUNT_INVALID (err u13))
+
 (define-map loans uint {
     borrower: principal,
     collateral-amount: uint,
@@ -305,5 +308,68 @@
             total-extension-fees: (get total-extension-fees extension-data),
             can-extend: (can-extend-loan loan-id)
         })
+    )
+)
+
+
+(define-private (can-topup-loan (loan-id uint))
+    (match (map-get? loans loan-id)
+        loan-data (and 
+            (not (get repaid loan-data))
+            (not (get liquidated loan-data))
+        )
+        false
+    )
+)
+
+(define-read-only (calculate-topup-benefit (loan-id uint) (additional-collateral uint))
+    (match (map-get? loans loan-id)
+        loan-data (let ((current-collateral (get collateral-amount loan-data))
+                       (loan-amount (get loan-amount loan-data))
+                       (new-collateral (+ current-collateral additional-collateral))
+                       (current-ratio (calculate-collateral-ratio current-collateral loan-amount))
+                       (new-ratio (calculate-collateral-ratio new-collateral loan-amount)))
+            (ok {
+                current-ratio: current-ratio,
+                new-ratio: new-ratio,
+                improvement: (- new-ratio current-ratio),
+                will-avoid-liquidation: (and 
+                    (< current-ratio LIQUIDATION_THRESHOLD)
+                    (>= new-ratio LIQUIDATION_THRESHOLD)
+                )
+            })
+        )
+        ERR_LOAN_NOT_FOUND
+    )
+)
+
+(define-public (topup-collateral (loan-id uint) (additional-amount uint))
+    (let ((loan-data (unwrap! (map-get? loans loan-id) ERR_LOAN_NOT_FOUND)))
+        
+        (asserts! (is-eq tx-sender (get borrower loan-data)) ERR_NOT_AUTHORIZED)
+        (asserts! (can-topup-loan loan-id) ERR_TOPUP_NOT_ALLOWED)
+        (asserts! (> additional-amount u0) ERR_TOPUP_AMOUNT_INVALID)
+        
+        (try! (stx-transfer? additional-amount tx-sender (as-contract tx-sender)))
+        
+        (let ((new-collateral (+ (get collateral-amount loan-data) additional-amount))
+              (new-ratio (calculate-collateral-ratio 
+                         (+ (get collateral-amount loan-data) additional-amount) 
+                         (get loan-amount loan-data))))
+            
+            (map-set loans loan-id (merge loan-data {
+                collateral-amount: new-collateral,
+                collateral-ratio: new-ratio
+            }))
+            
+            (var-set total-collateral (+ (var-get total-collateral) additional-amount))
+            
+            (ok {
+                success: true,
+                new-collateral-amount: new-collateral,
+                new-collateral-ratio: new-ratio,
+                topup-amount: additional-amount
+            })
+        )
     )
 )
