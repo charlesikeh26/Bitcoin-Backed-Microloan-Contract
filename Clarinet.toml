@@ -9,6 +9,10 @@ requirements = []
 path = 'contracts/Bitcoin-Backed-Microloan-Contract.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.loan-insurance-pool]
+path = 'contracts/loan-insurance-pool.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
